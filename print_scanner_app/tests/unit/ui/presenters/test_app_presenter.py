@@ -71,6 +71,7 @@ def _assume_printer_lp_for_digitization(monkeypatch: pytest.MonkeyPatch):
     import print_scanner_app.ui.presenters.app_presenter as ap_mod
 
     monkeypatch.setattr(ap_mod, "CAMERA_EXIT_SETTLE_S", 0.0)
+    monkeypatch.setattr(ap_mod, "POST_MOVE_SETTLE_S", 0.0)
 
 
 @pytest.fixture(autouse=True)
@@ -162,6 +163,83 @@ def test_move_film_pixels_without_container(test_logger):
     p = AppPresenter(logger=test_logger)
     r = p.move_film_pixels(1)
     assert isinstance(r, SimpleOk) and not r.ok
+
+
+def test_post_move_settle_after_successful_digitization_moves(
+    tmp_path, test_logger, monkeypatch: pytest.MonkeyPatch
+):
+    import print_scanner_app.ui.presenters.app_presenter as ap_mod
+
+    slept: list[float] = []
+    monkeypatch.setattr(ap_mod.time, "sleep", lambda s: slept.append(float(s)))
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"POST_MOVE_SETTLE_S": 0.250}),
+        encoding="utf-8",
+    )
+    c = Container(tmp_path, "settle-ok", test_logger)
+    p = AppPresenter(container=c, logger=test_logger)
+    monkeypatch.setattr(c, "printer_service", lambda: type("P", (), {"move_film": lambda self, px: True})())
+
+    assert p._move_film_printer_px(14)
+    assert p._advance_film_after_capture()
+    p._advance_film_for_realign(step_px=1)
+    assert p._retry_move_film(1)
+    assert slept == [0.250, 0.250, 0.250, 0.250]
+
+    slept.clear()
+    assert p.move_film_pixels(3).ok
+    assert slept == []
+
+
+def test_post_move_settle_skipped_on_failed_move(
+    tmp_path, test_logger, monkeypatch: pytest.MonkeyPatch
+):
+    import print_scanner_app.ui.presenters.app_presenter as ap_mod
+
+    slept: list[float] = []
+    monkeypatch.setattr(ap_mod.time, "sleep", lambda s: slept.append(float(s)))
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"POST_MOVE_SETTLE_S": 0.250}),
+        encoding="utf-8",
+    )
+    c = Container(tmp_path, "settle-fail", test_logger)
+    p = AppPresenter(container=c, logger=test_logger)
+    monkeypatch.setattr(c, "printer_service", lambda: type("P", (), {"move_film": lambda self, px: False})())
+
+    assert not p._move_film_printer_px(14)
+    assert not p._advance_film_after_capture()
+    p._advance_film_for_realign(step_px=1)
+    assert not p._retry_move_film(1)
+    assert slept == []
+
+
+def test_post_move_settle_reads_config_json_without_restart(
+    tmp_path, test_logger, monkeypatch: pytest.MonkeyPatch
+):
+    import print_scanner_app.ui.presenters.app_presenter as ap_mod
+
+    slept: list[float] = []
+    monkeypatch.setattr(ap_mod.time, "sleep", lambda s: slept.append(float(s)))
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"POST_MOVE_SETTLE_S": 0.4}), encoding="utf-8")
+    c = Container(tmp_path, "settle-cfg", test_logger)
+    p = AppPresenter(container=c, logger=test_logger)
+    monkeypatch.setattr(c, "printer_service", lambda: type("P", (), {"move_film": lambda self, px: True})())
+
+    assert p._move_film_printer_px(1)
+    assert slept == [0.4]
+
+    cfg_path.write_text(json.dumps({"POST_MOVE_SETTLE_S": 0.1}), encoding="utf-8")
+    slept.clear()
+    assert p._move_film_printer_px(1)
+    assert slept == [0.1]
+
+    cfg_path.write_text(json.dumps({"POST_MOVE_SETTLE_S": 99}), encoding="utf-8")
+    slept.clear()
+    assert p._move_film_printer_px(1)
+    assert slept == [ap_mod.POST_MOVE_SETTLE_MAX_S]
 
 
 def test_poll_alignment_debug_keys_r_clears_ui(tmp_path, test_logger, monkeypatch: pytest.MonkeyPatch):
@@ -1180,8 +1258,8 @@ def test_trigger_and_read_raw_name_no_second_fallback(
     assert called["n"] == 0
 
 
-def test_post_align_move_before_liveview_preview(tmp_path, test_logger, monkeypatch: pytest.MonkeyPatch):
-    """Tras alineación: move_film ocurre antes del capture_preview de UI."""
+def test_post_align_keeps_aligned_preview_not_post_move(tmp_path, test_logger, monkeypatch: pytest.MonkeyPatch):
+    """Tras el disparo: no hay capture_preview de UI después del move (evita el cuadro corrido)."""
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
@@ -1231,8 +1309,134 @@ def test_post_align_move_before_liveview_preview(tmp_path, test_logger, monkeypa
     assert "capture" in order
     assert "move:10" in order
     assert order.index("capture") < order.index("move:10")
-    assert order.index("move:10") < order.index("preview", order.index("move:10"))
-    assert p.last_captured_preview_jpeg() is not None
+    previews_after_move = [i for i, x in enumerate(order) if x == "preview" and i > order.index("move:10")]
+    assert previews_after_move == []
+    aligned_jpeg = p.last_captured_preview_jpeg()
+    assert aligned_jpeg is not None
+
+    monkeypatch.setattr(CameraService, "capture_preview_jpeg", lambda self, _s: _jpeg_bytes(0))
+    assert p.run_capture_tick() is False
+    assert p.last_captured_preview_jpeg() is aligned_jpeg
+
+
+def test_debug_aligned_e_freezes_img1_opencv_follows_next_frame(
+    tmp_path, test_logger, monkeypatch: pytest.MonkeyPatch
+):
+    """Debug 16 mm: img1 = JPEG pre-disparo; OpenCV recaptura el frame ya movido."""
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "CAMARA": "X",
+                "UMBRAL_PX_BLANCOS": 100,
+                "UMBRAL_GREY_PERFORACION": 245,
+                "FORMATO_DIGITALIZAR": "16mm",
+                "PRINTER_PATTERN_16MM": [14],
+                "DEBUG_PREVIEW_BURST": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    c = Container(tmp_path, "dbg-img1", test_logger)
+    p = AppPresenter(container=c, logger=test_logger)
+    p._mostrar_debug_ui = True
+
+    class Cam:
+        def exit(self):
+            return None
+
+    session = CameraSession(gp=None, camera=Cam(), usb_address="usb:0")
+    monkeypatch.setattr(
+        CameraService,
+        "open_session_for_capture",
+        lambda self, *a, **k: (session, None),
+    )
+    aligned = _jpeg_bytes(255)
+    moved = _jpeg_bytes(0)
+    captured = {"n": 0}
+
+    def preview(self, _s):
+        return moved if captured["n"] else aligned
+
+    def capture(self, _s):
+        captured["n"] += 1
+        return "_MG_0002.CR3"
+
+    viz: list[bytes] = []
+    monkeypatch.setattr(CameraService, "capture_preview_jpeg", preview)
+    monkeypatch.setattr(CameraService, "capture_raw_name", capture)
+    monkeypatch.setattr(
+        p,
+        "_run_alignment_debug_visualization",
+        lambda jpeg: viz.append(jpeg) or True,
+    )
+    monkeypatch.setattr(c, "printer_service", lambda: type("P", (), {"move_film": lambda self, px: True})())
+
+    assert p.run_start_digitization().ok
+    assert not p.run_capture_tick()
+    assert p.last_captured_preview_jpeg() is None
+    shot_preview = p._debug_frame_ctx.jpeg_bytes
+    assert shot_preview is aligned
+
+    p._debug_step_requested = True
+    assert p.run_capture_tick()
+    assert captured["n"] == 1
+    assert p.last_captured_preview_jpeg() is shot_preview
+    assert p._debug_frame_ctx is not None
+    assert p._debug_frame_ctx.jpeg_bytes is moved
+    assert viz[-1] is moved
+
+    p._debug_step_requested = True
+    assert not p.run_capture_tick()
+    assert captured["n"] == 1
+    assert p.last_captured_preview_jpeg() is shot_preview
+
+
+def test_debug_35mm_mid_e_does_not_update_img1(
+    tmp_path, test_logger, monkeypatch: pytest.MonkeyPatch
+):
+    """35 mm debug MID: perforación alineada sin disparo no pisa img1."""
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "CAMARA": "X",
+                "UMBRAL_PX_BLANCOS": 100,
+                "UMBRAL_GREY_PERFORACION": 245,
+                "FORMATO_DIGITALIZAR": "35mm",
+                "PRINTER_PATTERN_35MM": [30],
+                "DEBUG_PREVIEW_BURST": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    c = Container(tmp_path, "dbg-35mid", test_logger)
+    p = AppPresenter(container=c, logger=test_logger)
+    p._mostrar_debug_ui = True
+
+    class Cam:
+        def exit(self):
+            return None
+
+    session = CameraSession(gp=None, camera=Cam(), usb_address="usb:0")
+    monkeypatch.setattr(
+        CameraService,
+        "open_session_for_capture",
+        lambda self, *a, **k: (session, None),
+    )
+    aligned = _jpeg_bytes(255)
+    monkeypatch.setattr(CameraService, "capture_preview_jpeg", lambda self, _s: aligned)
+    monkeypatch.setattr(CameraService, "capture_raw_name", lambda self, _s: "_MG_0002.CR3")
+    monkeypatch.setattr(p, "_run_alignment_debug_visualization", lambda _jpeg: True)
+    monkeypatch.setattr(c, "printer_service", lambda: type("P", (), {"move_film": lambda self, px: True})())
+
+    assert p.run_start_digitization().ok
+    assert not p.run_capture_tick()
+    p._debug_step_requested = True
+    assert p.run_capture_tick()
+    shot_jpeg = p.last_captured_preview_jpeg()
+    assert shot_jpeg is aligned
+    p._debug_step_requested = True
+    assert not p.run_capture_tick()
+    assert p.last_captured_preview_jpeg() is shot_jpeg
 
 
 def test_capture_without_raw_name_pauses(tmp_path, test_logger, monkeypatch: pytest.MonkeyPatch):
@@ -1363,9 +1567,12 @@ def test_35mm_mid_phase_moves_pattern_without_extra_capture(tmp_path, test_logge
     assert p.run_capture_tick()
     assert raw_calls["n"] == 1
     assert moved == [30]
+    shot_jpeg = p.last_captured_preview_jpeg()
+    assert shot_jpeg is not None
     assert not p.run_capture_tick()
     assert raw_calls["n"] == 1
     assert moved == [30, 30]
+    assert p.last_captured_preview_jpeg() is shot_jpeg
 
 
 def test_capture_tick_shoots_when_aligned(tmp_path, test_logger, monkeypatch: pytest.MonkeyPatch):
@@ -1402,6 +1609,201 @@ def test_capture_tick_shoots_when_aligned(tmp_path, test_logger, monkeypatch: py
     monkeypatch.setattr(c, "printer_service", lambda: FakePrinter())
     assert p.run_start_digitization().ok
     assert p.run_capture_tick()
+
+
+class _ListHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
+def _trace_logger(name: str) -> tuple[logging.Logger, _ListHandler]:
+    """
+    Logger aislado con nivel INFO explícito y handler propio.
+
+    No depende de propagación ni de ``caplog``: otros tests llaman a
+    ``build_logger("print_scanner_app", level=ERROR)`` y dejan al padre en ERROR.
+    """
+    lg = logging.getLogger(f"print_scanner_app.tests.{name}")
+    lg.setLevel(logging.INFO)
+    lg.propagate = False
+    for h in list(lg.handlers):
+        lg.removeHandler(h)
+    h = _ListHandler()
+    lg.addHandler(h)
+    return lg, h
+
+
+def _capture_detail_records(handler: _ListHandler) -> list[str]:
+    return [m for m in handler.messages if "CAP-TICK-TRACE capture-detail" in m]
+
+
+def test_capture_tick_trace_logs_capture_detail(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    """Con DEBUG_CAPTURE_TICK_TRACE: se pasa ``timing=`` y se emite ``capture-detail``."""
+    test_logger, handler = _trace_logger("capture-detail")
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "CAMARA": "X",
+                "UMBRAL_PX_BLANCOS": 100,
+                "UMBRAL_GREY_PERFORACION": 245,
+                "DEBUG_CAPTURE_TICK_TRACE": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    c = Container(tmp_path, "trace-detail", test_logger)
+    p = AppPresenter(container=c, logger=test_logger)
+
+    class Cam:
+        def exit(self):
+            return None
+
+    session = CameraSession(gp=None, camera=Cam(), usb_address="usb:0")
+    monkeypatch.setattr(
+        CameraService,
+        "open_session_for_capture",
+        lambda self, *a, **k: (session, None),
+    )
+    monkeypatch.setattr(CameraService, "capture_preview_jpeg", lambda self, _s: _jpeg_bytes(255))
+
+    seen_kwargs: list[dict] = []
+
+    def _capture(self, _s, **kw):
+        seen_kwargs.append(kw)
+        tm = kw.get("timing")
+        assert isinstance(tm, dict)
+        tm.update(
+            {
+                "vf_get_s": 0.41,
+                "vf_set_s": 0.39,
+                "vf_ok": True,
+                "vf_mode": "single",
+                "settle_s": 0.08,
+                "capture_s": 2.31,
+                "reported": "capt0002.jpg",
+                "folder": "/store_00020001/DCIM/100CANON",
+                "resolve_s": 0.0,
+                "total_s": 3.19,
+            }
+        )
+        return "_MG_0002.CR3"
+
+    monkeypatch.setattr(CameraService, "capture_raw_name", _capture)
+    monkeypatch.setattr(c, "printer_service", lambda: type("P", (), {"move_film": lambda self, px: True})())
+
+    assert p.run_start_digitization().ok
+    assert p.run_capture_tick()
+
+    assert seen_kwargs and "timing" in seen_kwargs[0]
+    lines = _capture_detail_records(handler)
+    assert len(lines) == 1
+    line = lines[0]
+    for frag in (
+        "vf_get=0.410",
+        "vf_set=0.390",
+        "vf_ok=True",
+        "vf_mode=single",
+        "settle=0.080",
+        "capture=2.310",
+        "resolve=0.000",
+        "reported=capt0002.jpg",
+        "folder=/store_00020001/DCIM/100CANON",
+        "total=3.190",
+    ):
+        assert frag in line
+    assert "error=" not in line
+
+
+def test_capture_tick_trace_logs_capture_detail_on_exception(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    """Si ``capture()`` lanza, ``capture-detail`` sale igual con las claves disponibles y ``error=``."""
+    test_logger, handler = _trace_logger("capture-detail-exc")
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "CAMARA": "X",
+                "UMBRAL_PX_BLANCOS": 100,
+                "UMBRAL_GREY_PERFORACION": 245,
+                "DEBUG_CAPTURE_TICK_TRACE": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    c = Container(tmp_path, "trace-detail-exc", test_logger)
+    p = AppPresenter(container=c, logger=test_logger)
+
+    class Cam:
+        def exit(self):
+            return None
+
+    session = CameraSession(gp=None, camera=Cam(), usb_address="usb:0")
+    monkeypatch.setattr(
+        CameraService,
+        "open_session_for_capture",
+        lambda self, *a, **k: (session, None),
+    )
+    monkeypatch.setattr(CameraService, "capture_preview_jpeg", lambda self, _s: _jpeg_bytes(255))
+
+    def _capture(self, _s, **kw):
+        tm = kw["timing"]
+        tm.update({"vf_get_s": 0.4, "vf_set_s": 0.4, "vf_ok": True, "settle_s": 0.08, "capture_s": 1.5, "total_s": 2.38})
+        raise RuntimeError("[-110] I/O in progress")
+
+    monkeypatch.setattr(CameraService, "capture_raw_name", _capture)
+    monkeypatch.setattr(c, "printer_service", lambda: type("P", (), {"move_film": lambda self, px: True})())
+
+    assert p.run_start_digitization().ok
+    assert not p.run_capture_tick()
+
+    lines = _capture_detail_records(handler)
+    assert len(lines) == 1
+    line = lines[0]
+    assert "capture=1.500" in line
+    assert "reported=-" in line
+    assert "folder=-" in line
+    assert "resolve=-" in line
+    assert "error=[-110] I/O in progress" in line
+    assert p.is_paused()
+
+
+def test_capture_tick_without_trace_does_not_pass_timing(
+    tmp_path, test_logger, monkeypatch: pytest.MonkeyPatch
+):
+    """Sin trace: ``capture_raw_name(session)`` sin kwargs (compatibilidad con doubles ``(self, _s)``)."""
+    (tmp_path / "config.json").write_text(
+        json.dumps({"CAMARA": "X", "UMBRAL_PX_BLANCOS": 100, "UMBRAL_GREY_PERFORACION": 245}),
+        encoding="utf-8",
+    )
+    c = Container(tmp_path, "no-trace", test_logger)
+    p = AppPresenter(container=c, logger=test_logger)
+
+    class Cam:
+        def exit(self):
+            return None
+
+    session = CameraSession(gp=None, camera=Cam(), usb_address="usb:0")
+    monkeypatch.setattr(
+        CameraService,
+        "open_session_for_capture",
+        lambda self, *a, **k: (session, None),
+    )
+    monkeypatch.setattr(CameraService, "capture_preview_jpeg", lambda self, _s: _jpeg_bytes(255))
+
+    calls: list[tuple] = []
+
+    def _capture(self, _s, *a, **kw):
+        calls.append((a, kw))
+        return "_MG_0002.CR3"
+
+    monkeypatch.setattr(CameraService, "capture_raw_name", _capture)
+    monkeypatch.setattr(c, "printer_service", lambda: type("P", (), {"move_film": lambda self, px: True})())
+
+    assert p.run_start_digitization().ok
+    assert p.run_capture_tick()
+    assert calls == [((), {})]
 
 
 def test_debug_step_e_moves_one_px_and_recaptures_debug(

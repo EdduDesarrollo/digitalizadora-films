@@ -308,8 +308,16 @@ class CameraService:
             apply_saved_config=apply_saved_config,
         )
 
-    def capture_raw_name(self, session: CameraSession) -> Optional[str]:
-        return trigger_capture_and_get_raw_name(session.camera, session.gp)
+    def capture_raw_name(
+        self,
+        session: CameraSession,
+        *,
+        timing: dict | None = None,
+    ) -> Optional[str]:
+        """``timing``: dict opcional para desglose de tiempos (ver ``trigger_capture_and_get_raw_name``)."""
+        if timing is None:
+            return trigger_capture_and_get_raw_name(session.camera, session.gp)
+        return trigger_capture_and_get_raw_name(session.camera, session.gp, timing=timing)
 
     def trigger_immediate_release(self, session: CameraSession) -> bool:
         """Still rápido vía eosremoterelease=Immediate (sin esperar archivo PTP)."""
