@@ -648,6 +648,262 @@ def test_trigger_capture_and_get_raw_name():
     assert gc.trigger_capture_and_get_raw_name(Cam(), GP()) == "R000123.CR3"
 
 
+_CAPTURE_TIMING_KEYS = (
+    "vf_get_s",
+    "vf_set_s",
+    "vf_ok",
+    "vf_mode",
+    "settle_s",
+    "capture_s",
+    "reported",
+    "folder",
+    "resolve_s",
+    "total_s",
+)
+
+
+def _timing_gp():
+    """GP double con árbol ``main/actions/viewfinder`` para que el apagado de EVF llegue a ``set_config``."""
+
+    class VF:
+        value = 1
+
+    class GP:
+        GP_OK = 0
+        GP_CAPTURE_IMAGE = object()
+
+        @staticmethod
+        def gp_widget_get_child_by_name(parent, name):
+            if name in ("main", "actions"):
+                return 0, name
+            if name == "viewfinder":
+                return 0, VF
+            return -1, None
+
+        @staticmethod
+        def gp_widget_set_value(widget, value):
+            widget.value = value
+
+    return GP()
+
+
+def test_trigger_capture_timing_fills_all_keys(monkeypatch):
+    monkeypatch.setattr(gc, "_VIEWFINDER_OFF_SETTLE_S", 0.0)
+
+    class FP:
+        name = "capt0007.jpg"
+        folder = "/store_00020001/DCIM/100CANON"
+
+    class Cam:
+        def get_config(self):
+            return "cfg"
+
+        def set_config(self, cfg):
+            return None
+
+        def capture(self, mode):
+            return FP()
+
+    timing: dict = {}
+    assert gc.trigger_capture_and_get_raw_name(Cam(), _timing_gp(), timing=timing) == "capt0007.CR3"
+    assert set(_CAPTURE_TIMING_KEYS) <= set(timing)
+    assert timing["vf_ok"] is True
+    assert timing["vf_mode"] == "tree"
+    assert timing["reported"] == "capt0007.jpg"
+    assert timing["folder"] == "/store_00020001/DCIM/100CANON"
+    for k in ("vf_get_s", "vf_set_s", "settle_s", "capture_s", "resolve_s", "total_s"):
+        assert isinstance(timing[k], float) and timing[k] >= 0.0
+    assert timing["total_s"] >= timing["capture_s"]
+
+
+def test_trigger_capture_timing_records_capture_when_it_raises(monkeypatch):
+    monkeypatch.setattr(gc, "_VIEWFINDER_OFF_SETTLE_S", 0.0)
+
+    class Cam:
+        def get_config(self):
+            return "cfg"
+
+        def set_config(self, cfg):
+            return None
+
+        def capture(self, mode):
+            raise RuntimeError("[-110] I/O in progress")
+
+    timing: dict = {}
+    with pytest.raises(RuntimeError):
+        gc.trigger_capture_and_get_raw_name(Cam(), _timing_gp(), timing=timing)
+    assert "capture_s" in timing and timing["capture_s"] >= 0.0
+    assert "total_s" in timing and timing["total_s"] >= 0.0
+    assert timing["vf_ok"] is True
+    assert "reported" not in timing
+    assert "resolve_s" not in timing
+
+
+def test_trigger_capture_timing_empty_name_marks_fallback(monkeypatch):
+    """Sin nombre reportado: ``reported=None`` y el fallback (listar tarjeta) cae en ``resolve_s``."""
+    monkeypatch.setattr(gc, "_VIEWFINDER_OFF_SETTLE_S", 0.0)
+
+    class FP:
+        name = ""
+        folder = None
+
+    class FL:
+        def __init__(self, names):
+            self._names = names
+
+        def count(self):
+            return len(self._names)
+
+        def get_name(self, j):
+            return self._names[j]
+
+    class Cam:
+        def get_config(self):
+            raise RuntimeError("no config")
+
+        def capture(self, mode):
+            return FP()
+
+        def folder_list_files(self, p):
+            return FL(["prev.CR3"]) if p == "/" else FL([])
+
+        def folder_list_folders(self, p):
+            return FL([])
+
+    timing: dict = {}
+    assert gc.trigger_capture_and_get_raw_name(Cam(), _timing_gp(), timing=timing) == "prev.CR3"
+    assert timing["reported"] is None
+    assert timing["folder"] is None
+    assert timing["vf_ok"] is False
+    assert "vf_get_s" in timing  # get_config lanzó, pero la duración quedó
+    assert "vf_set_s" not in timing
+    assert timing["resolve_s"] >= 0.0
+
+
+def test_disable_viewfinder_timing_separates_get_and_set():
+    class Cam:
+        def get_config(self):
+            return "cfg"
+
+        def set_config(self, cfg):
+            return None
+
+    timing: dict = {}
+    assert gc.disable_viewfinder_best_effort(Cam(), _timing_gp(), timing=timing) is True
+    assert timing["vf_ok"] is True
+    assert timing["vf_mode"] == "tree"
+    assert timing["vf_get_s"] >= 0.0
+    assert timing["vf_set_s"] >= 0.0
+
+
+def test_disable_viewfinder_single_skips_tree():
+    """Con ``get_single_config``/``set_single_config`` no se baja el árbol."""
+
+    class W:
+        value = 1
+
+    class Cam:
+        def __init__(self):
+            self.gets = 0
+            self.sets = 0
+            self.tree_gets = 0
+
+        def get_single_config(self, name):
+            self.gets += 1
+            assert name == "viewfinder"
+            return W()
+
+        def set_single_config(self, name, widget):
+            self.sets += 1
+            assert name == "viewfinder"
+            assert widget.value == 0
+
+        def get_config(self):
+            self.tree_gets += 1
+            raise AssertionError("no debe usar get_config en camino single")
+
+    class GP:
+        @staticmethod
+        def gp_widget_set_value(widget, value):
+            widget.value = value
+
+    cam = Cam()
+    timing: dict = {}
+    assert gc.disable_viewfinder_best_effort(cam, GP(), timing=timing) is True
+    assert cam.gets == 1 and cam.sets == 1 and cam.tree_gets == 0
+    assert timing["vf_mode"] == "single"
+    assert timing["vf_ok"] is True
+    assert "vf_get_s" in timing and "vf_set_s" in timing
+
+
+def test_disable_viewfinder_single_tuple_result():
+    """Binding que devuelve ``(GP_OK, widget)`` se desempaqueta."""
+
+    class W:
+        value = 1
+
+    class Cam:
+        def get_single_config(self, name):
+            return 0, W()
+
+        def set_single_config(self, name, widget):
+            assert widget.value == 0
+
+        def get_config(self):
+            raise AssertionError("no tree")
+
+    class GP:
+        @staticmethod
+        def gp_widget_set_value(widget, value):
+            widget.value = value
+
+    assert gc.disable_viewfinder_best_effort(Cam(), GP()) is True
+
+
+def test_disable_viewfinder_single_raises_falls_back_to_tree():
+    class W:
+        def __init__(self):
+            self.value = 1
+
+    class GP:
+        GP_OK = 0
+
+        @staticmethod
+        def gp_widget_get_child_by_name(parent, name):
+            if name in ("main", "actions"):
+                return 0, name
+            if name == "viewfinder":
+                return 0, W()
+            return -1, None
+
+        @staticmethod
+        def gp_widget_set_value(widget, value):
+            widget.value = value
+
+    class Cam:
+        def __init__(self):
+            self.tree_sets = 0
+
+        def get_single_config(self, name):
+            raise RuntimeError("[-1] Generic Error")
+
+        def set_single_config(self, name, widget):
+            raise AssertionError("no single set tras get fallido")
+
+        def get_config(self):
+            return "cfg"
+
+        def set_config(self, cfg):
+            self.tree_sets += 1
+
+    cam = Cam()
+    timing: dict = {}
+    assert gc.disable_viewfinder_best_effort(cam, GP(), timing=timing) is True
+    assert cam.tree_sets == 1
+    assert timing["vf_mode"] == "tree"
+    assert timing["vf_ok"] is True
+
+
 def test_jpg_basename_to_cr3_name():
     assert gc.jpg_basename_to_cr3_name("capt0000.jpg") == "capt0000.CR3"
     assert gc.jpg_basename_to_cr3_name("CAPT0001.JPG") == "CAPT0001.CR3"

@@ -529,7 +529,12 @@ def find_latest_raw_on_camera(
     return None, None
 
 
-def trigger_capture_and_get_raw_name(camera, gp) -> Optional[str]:
+def trigger_capture_and_get_raw_name(
+    camera,
+    gp,
+    *,
+    timing: Optional[dict] = None,
+) -> Optional[str]:
     """
     Dispara una captura y retorna el nombre ``.CR3`` (derivado del reportado por gphoto).
 
@@ -538,18 +543,53 @@ def trigger_capture_and_get_raw_name(camera, gp) -> Optional[str]:
 
     No descarga archivos. Si ``capture()`` no reporta nombre, delega un fallback
     acotado a ``resolve_raw_name_after_capture`` (listar RAW más reciente una vez).
+
+    ``timing``: dict opcional que se rellena con duraciones (``perf_counter``) y
+    metadatos del disparo: ``vf_get_s``, ``vf_set_s``, ``vf_ok``, ``settle_s``,
+    ``capture_s``, ``reported``, ``folder``, ``resolve_s``, ``total_s``.
+    ``capture_s`` y ``total_s`` quedan registrados aunque ``capture()`` lance.
+    Sin ``timing`` el comportamiento es idéntico (sin medición).
     """
-    disable_viewfinder_best_effort(camera, gp)
-    if _VIEWFINDER_OFF_SETTLE_S > 0:
-        time.sleep(_VIEWFINDER_OFF_SETTLE_S)
-    file_path = camera.capture(gp.GP_CAPTURE_IMAGE)
-    reported = getattr(file_path, "name", None)
-    if reported is None:
-        return resolve_raw_name_after_capture(camera, gp, None)
-    s = str(reported).strip()
-    if not s:
-        return resolve_raw_name_after_capture(camera, gp, None)
-    return resolve_raw_name_after_capture(camera, gp, s)
+    if timing is None:
+        disable_viewfinder_best_effort(camera, gp)
+        if _VIEWFINDER_OFF_SETTLE_S > 0:
+            time.sleep(_VIEWFINDER_OFF_SETTLE_S)
+        file_path = camera.capture(gp.GP_CAPTURE_IMAGE)
+        reported = getattr(file_path, "name", None)
+        if reported is None:
+            return resolve_raw_name_after_capture(camera, gp, None)
+        s = str(reported).strip()
+        if not s:
+            return resolve_raw_name_after_capture(camera, gp, None)
+        return resolve_raw_name_after_capture(camera, gp, s)
+
+    t0 = time.perf_counter()
+    try:
+        disable_viewfinder_best_effort(camera, gp, timing=timing)
+        t_settle0 = time.perf_counter()
+        if _VIEWFINDER_OFF_SETTLE_S > 0:
+            time.sleep(_VIEWFINDER_OFF_SETTLE_S)
+        timing["settle_s"] = time.perf_counter() - t_settle0
+
+        t_cap0 = time.perf_counter()
+        try:
+            file_path = camera.capture(gp.GP_CAPTURE_IMAGE)
+        finally:
+            timing["capture_s"] = time.perf_counter() - t_cap0
+
+        reported = getattr(file_path, "name", None)
+        folder = getattr(file_path, "folder", None)
+        s = str(reported).strip() if reported is not None else ""
+        timing["reported"] = s or None
+        timing["folder"] = (str(folder).strip() or None) if folder is not None else None
+
+        t_res0 = time.perf_counter()
+        try:
+            return resolve_raw_name_after_capture(camera, gp, s or None)
+        finally:
+            timing["resolve_s"] = time.perf_counter() - t_res0
+    finally:
+        timing["total_s"] = time.perf_counter() - t0
 
 
 _EOSREMOTERELEASE_PATHS = (
@@ -600,18 +640,136 @@ _VIEWFINDER_PATHS = (
 _VIEWFINDER_OFF_SETTLE_S = 0.08
 
 
-def disable_viewfinder_best_effort(camera, gp) -> bool:
+def disable_viewfinder_best_effort(
+    camera,
+    gp,
+    *,
+    timing: Optional[dict] = None,
+) -> bool:
     """
     Apaga EVF/viewfinder (best-effort).
 
     Usado antes de Immediate (digitación) y antes de ``camera.exit()``.
     Reduce el riesgo de still sin archivo en SD o ``[-110] I/O in progress``
     tras live view / ``capture_preview``.
+
+    Camino rápido: ``get_single_config("viewfinder")`` / ``set_single_config``
+    (un widget, sin bajar el árbol completo; ~0.02 s vs ~0.4 s medidos).
+    Si el binding no lo expone o la llamada falla, cae al árbol completo
+    (``get_config`` / ``set_config``) como antes.
+
+    ``timing``: dict opcional; se rellena ``vf_mode`` (``single`` | ``tree``),
+    ``vf_get_s``, ``vf_set_s`` y ``vf_ok`` (resultado). Las duraciones quedan
+    registradas aunque la llamada PTP lance.
     """
+    single = _disable_viewfinder_single(camera, gp, timing)
+    if single is not None:
+        if timing is not None:
+            timing["vf_mode"] = "single"
+            timing["vf_ok"] = single
+        return single
+    if timing is not None:
+        timing["vf_mode"] = "tree"
+    ok = _disable_viewfinder_tree(camera, gp, timing)
+    if timing is not None:
+        timing["vf_ok"] = ok
+    return ok
+
+
+# Nombre de widget para ``get_single_config`` (sin path ``main/actions/``).
+_VIEWFINDER_SINGLE_NAME = "viewfinder"
+
+
+def _unwrap_single_config_result(result: Any):
+    """
+    Normaliza el retorno de ``Camera.get_single_config``.
+
+    python-gphoto2 a veces entrega el widget, a veces ``(error_code, widget)``
+    (docstring C vs binding). Un entero de error o un par con código < 0
+    se tratan como fallo (el caller cae al árbol).
+    """
+    if result is None:
+        return None
+    if isinstance(result, (tuple, list)) and len(result) == 2:
+        code, widget = result
+        if isinstance(code, int) and code < 0:
+            return None
+        return widget
+    if isinstance(result, int):
+        return None
+    return result
+
+
+def _set_widget_off(widget, gp) -> bool:
+    """Toggle/int: 0 = off. Choice widgets: label "Off"/equivalente o el primero."""
+    try:
+        gp.gp_widget_set_value(widget, 0)
+        return True
+    except Exception:  # noqa: BLE001
+        pass
+    from print_scanner_app.infrastructure.camera.camera_config_locale import get_widget_choices
+
+    choices = get_widget_choices(widget, gp) or []
+    off_lbl = None
+    for c in choices:
+        low = str(c).strip().casefold()
+        if low in ("0", "off", "false", "no", "apagado", "desactivar"):
+            off_lbl = c
+            break
+    if off_lbl is None and choices:
+        off_lbl = choices[0]
+    if off_lbl is None:
+        return False
+    try:
+        gp.gp_widget_set_value(widget, off_lbl)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _disable_viewfinder_single(camera, gp, timing: Optional[dict]) -> Optional[bool]:
+    """
+    Apaga viewfinder vía widget único.
+
+    Retorna ``True`` si ``set_single_config`` fue aceptado; ``None`` si este camino
+    no está disponible o falló (el caller cae al árbol completo).
+    """
+    get_single = getattr(camera, "get_single_config", None)
+    set_single = getattr(camera, "set_single_config", None)
+    if not callable(get_single) or not callable(set_single):
+        return None
+    t_get0 = time.perf_counter() if timing is not None else 0.0
+    try:
+        widget = _unwrap_single_config_result(get_single(_VIEWFINDER_SINGLE_NAME))
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if timing is not None:
+            timing["vf_get_s"] = time.perf_counter() - t_get0
+    if widget is None:
+        return None
+    if not _set_widget_off(widget, gp):
+        return None
+    t_set0 = time.perf_counter() if timing is not None else 0.0
+    try:
+        set_single(_VIEWFINDER_SINGLE_NAME, widget)
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if timing is not None:
+            timing["vf_set_s"] = time.perf_counter() - t_set0
+    return True
+
+
+def _disable_viewfinder_tree(camera, gp, timing: Optional[dict]) -> bool:
+    t_get0 = time.perf_counter() if timing is not None else 0.0
     try:
         config = camera.get_config()
     except Exception:  # noqa: BLE001
         return False
+    finally:
+        if timing is not None:
+            timing["vf_get_s"] = time.perf_counter() - t_get0
     widget = None
     for path in _VIEWFINDER_PATHS:
         widget = _config_widget_at_path(config, gp, path)
@@ -620,25 +778,14 @@ def disable_viewfinder_best_effort(camera, gp) -> bool:
     if widget is None:
         return False
     try:
-        # Toggle/int: 0 = off. Choice widgets: primer label "Off"/equivalente.
+        if not _set_widget_off(widget, gp):
+            return False
+        t_set0 = time.perf_counter() if timing is not None else 0.0
         try:
-            gp.gp_widget_set_value(widget, 0)
-        except Exception:  # noqa: BLE001
-            from print_scanner_app.infrastructure.camera.camera_config_locale import get_widget_choices
-
-            choices = get_widget_choices(widget, gp) or []
-            off_lbl = None
-            for c in choices:
-                low = str(c).strip().casefold()
-                if low in ("0", "off", "false", "no", "apagado", "desactivar"):
-                    off_lbl = c
-                    break
-            if off_lbl is None and choices:
-                off_lbl = choices[0]
-            if off_lbl is None:
-                return False
-            gp.gp_widget_set_value(widget, off_lbl)
-        camera.set_config(config)
+            camera.set_config(config)
+        finally:
+            if timing is not None:
+                timing["vf_set_s"] = time.perf_counter() - t_set0
         return True
     except Exception:  # noqa: BLE001
         return False

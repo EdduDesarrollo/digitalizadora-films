@@ -44,7 +44,7 @@ time_lapse/**/*.log
 config.json 
 
 # Logs
-*.log
+*.log*
 print_scanner_app/logs/*
 
 # OS

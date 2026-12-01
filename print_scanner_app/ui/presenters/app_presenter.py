@@ -42,7 +42,7 @@ PauseUiCb = Callable[[], None]
 # Ráfaga de previews de debug: for _ in range(5): capture_preview; sleep(0.01).
 # Override opcional en config.json: DEBUG_PREVIEW_BURST, DEBUG_PREVIEW_BURST_SLEEP.
 PREVIEW_BURST_DEFAULT = 5
-PREVIEW_BURST_SLEEP_DEFAULT = 0.01
+PREVIEW_BURST_SLEEP_DEFAULT = 0.02
 
 # Pausa + popup de mantenimiento impresora (`docs/PAUSAR_500_FRAMES.md`).
 PRINTER_CLEAN_FRAME_INTERVAL = 500
@@ -60,7 +60,10 @@ RAW_DOWNLOAD_CAPTURE_IDLE_TIMEOUT_S = 5.0
 # Digitación rápida: Immediate + predicción CR3 (sin capture() bloqueante).
 # Prueba: sin tope/wait de unconfirmed; se encola pending hasta pausa manual o ×500.
 # Sigue activa la pausa por desync (CR3 en cámara más nuevo que el esperado).
-IMMEDIATE_TO_MOVE_DELAY_S = 0.5
+IMMEDIATE_TO_MOVE_DELAY_S = 0
+# Default / tope de POST_MOVE_SETTLE_S en config.json (tras move_film OK, no antes).
+POST_MOVE_SETTLE_S = 0.250
+POST_MOVE_SETTLE_MAX_S = 2.0
 # Tras cerrar sesiones gphoto al salir: deja asentar el USB/PTP (sin power-cycle).
 # En el path de exit de UI se omite (settle=False): el sleep en el hilo principal
 # dispara el diálogo "forzar/esperar" del escritorio.
@@ -1490,6 +1493,25 @@ class AppPresenter:
             except Exception as e:  # noqa: BLE001
                 self._log.error("alignment_timeout_callback falló: %s", e)
 
+    def _post_move_settle_s(self) -> float:
+        """Segundos a dormir tras ``move_film`` OK. Lee ``config.json`` en cada movimiento."""
+        delay = POST_MOVE_SETTLE_S
+        if self._container is not None:
+            try:
+                raw = self._container.config_repo.load().get("POST_MOVE_SETTLE_S", delay)
+                delay = float(raw)
+            except (TypeError, ValueError):
+                delay = POST_MOVE_SETTLE_S
+        if delay != delay:  # NaN
+            delay = POST_MOVE_SETTLE_S
+        return max(0.0, min(POST_MOVE_SETTLE_MAX_S, delay))
+
+    def _sleep_after_film_move(self) -> None:
+        """Espera tras un ``move_film`` OK. ``POST_MOVE_SETTLE_S<=0`` no duerme."""
+        delay = self._post_move_settle_s()
+        if delay > 0:
+            time.sleep(delay)
+
     def _move_film_printer_px(self, px: int) -> bool:
         if self._container is None:
             return False
@@ -1501,7 +1523,9 @@ class AppPresenter:
         if not ok:
             self._capture_last_error = t("capture.move_film_fail")
             self.run_pause_digitization()
-        return ok
+            return False
+        self._sleep_after_film_move()
+        return True
 
     def _init_cr3_prediction_baseline(self) -> str | None:
         """
@@ -1577,7 +1601,11 @@ class AppPresenter:
 
     def _shoot_immediate_predicted_and_advance(self, *, move_px: int | None = None) -> bool:
         """
-        Viewfinder off → ``camera.capture()`` → observe_raw(nombre real) → move → live view UI.
+        Viewfinder off → ``camera.capture()`` → observe_raw(nombre real) → move.
+
+        La UI sigue mostrando el JPEG de alineación previo al disparo (film quieto).
+        No se pide ``capture_preview`` tras el salto de patrón: el EVF recién
+        reabierto con el motor andando era el cuadro corrido en pantalla.
 
         Usa ``capture()`` (no Immediate) para que el still persista en SD tras live view.
         La predicción solo fija el nombre esperado previo; el pending usa el RAW reportado.
@@ -1597,18 +1625,25 @@ class AppPresenter:
 
         trace = self._capture_tick_trace_enabled()
         t0 = time.perf_counter() if trace else 0.0
+        # Solo con trace se pasa ``timing=``: los doubles de ``capture_raw_name``
+        # en tests usan firma ``(self, session)``.
+        capture_timing: dict | None = {} if trace else None
+        capture_kw = {"timing": capture_timing} if trace else {}
         try:
             observed = self._container.camera_service().capture_raw_name(
-                self._capture_session
+                self._capture_session, **capture_kw
             )
         except Exception as e:  # noqa: BLE001
             self._capture_last_error = str(e)
             self._log.warning("capture() en digitación falló: %s", e)
             self.run_pause_digitization()
             if trace:
+                self._log_capture_detail_timing(capture_timing, error=str(e))
                 self._log_post_align_timing(t0=t0, t_after_capture=time.perf_counter())
             return False
         t_cap = time.perf_counter() if trace else 0.0
+        if trace:
+            self._log_capture_detail_timing(capture_timing)
         raw_name = (observed or "").strip()
         if not raw_name:
             self._capture_last_error = t("capture.immediate_fail")
@@ -1663,11 +1698,14 @@ class AppPresenter:
                 moved = self._advance_film_after_capture()
             if trace:
                 t_move = time.perf_counter()
+                if moved:
+                    t_move -= self._post_move_settle_s()
+                    if t_obs is not None and t_move < t_obs:
+                        t_move = t_obs
             if not moved:
                 return False
 
             self._try_confirm_unconfirmed_shots()
-            self._refresh_liveview_preview_after_capture()
             if trace:
                 t_prev = time.perf_counter()
             if not self._container.app_state.pause_pending:
@@ -1686,20 +1724,55 @@ class AppPresenter:
                 self._finalize_deferred_pause()
         return changed
 
-    def _refresh_liveview_preview_after_capture(self) -> None:
-        """Live view post-disparo para UI (modo captured); no bloquea el move si se llama después."""
-        if self._container is None or self._capture_session is None:
-            return
-        try:
-            self._last_captured_preview_jpeg = self._container.camera_service().capture_preview_jpeg(
-                self._capture_session
-            )
-        except Exception:  # noqa: BLE001
-            self._last_captured_preview_jpeg = None
-
     def _pause_after_capture_without_raw_name(self) -> None:
         self._capture_last_error = t("err.capture_no_raw_fallback")
         self.run_pause_digitization()
+
+    def _log_capture_detail_timing(
+        self,
+        timing: dict | None,
+        *,
+        error: str | None = None,
+    ) -> None:
+        """
+        Desglose de ``capture_raw_name`` (``DEBUG_CAPTURE_TICK_TRACE``):
+        viewfinder off (``get_config`` / ``set_config``), settle, ``camera.capture()``,
+        nombre/carpeta reportados y resolución del ``.CR3``.
+
+        ``total`` debe coincidir (±ms) con ``dt_capture`` de ``post-align`` del
+        mismo disparo. Claves ausentes se imprimen como ``-``.
+        """
+        if not self._capture_tick_trace_enabled():
+            return
+        tm = timing or {}
+
+        def _sec(key: str) -> str:
+            v = tm.get(key)
+            return f"{float(v):.3f}" if isinstance(v, (int, float)) else "-"
+
+        def _txt(key: str) -> str:
+            v = tm.get(key)
+            if v is None:
+                return "-"
+            s = str(v).strip()
+            return s or "-"
+
+        vf_ok = tm.get("vf_ok")
+        parts = [
+            f"vf_get={_sec('vf_get_s')}",
+            f"vf_set={_sec('vf_set_s')}",
+            f"vf_ok={'-' if vf_ok is None else bool(vf_ok)}",
+            f"vf_mode={_txt('vf_mode')}",
+            f"settle={_sec('settle_s')}",
+            f"capture={_sec('capture_s')}",
+            f"resolve={_sec('resolve_s')}",
+            f"reported={_txt('reported')}",
+            f"folder={_txt('folder')}",
+            f"total={_sec('total_s')}",
+        ]
+        if error:
+            parts.append(f"error={error.strip() or '-'}")
+        self._log.info("CAP-TICK-TRACE capture-detail %s", " ".join(parts))
 
     def _log_post_align_timing(
         self,
@@ -1740,7 +1813,6 @@ class AppPresenter:
                 return False
             self._advance_film_for_realign(step_px=ALIGNMENT_SEARCH_STEP_PX)
             return False
-        self._last_captured_preview_jpeg = jpeg
         result = self._analyze_alignment_from_jpeg(jpeg)
         if result is None:
             self._capture_last_error = t("capture.align_analyze_fail")
@@ -1749,6 +1821,7 @@ class AppPresenter:
             self._advance_film_for_realign(step_px=ALIGNMENT_SEARCH_STEP_PX)
             return False
         if result.aligned:
+            self._last_captured_preview_jpeg = jpeg
             self._reset_alignment_attempts()
             return self._execute_capture_after_alignment()
         self._capture_last_error = t(
@@ -1784,7 +1857,6 @@ class AppPresenter:
                 return False
             self._advance_film_for_realign(step_px=ALIGNMENT_SEARCH_STEP_PX)
             return False
-        self._last_captured_preview_jpeg = jpeg
         result = self._analyze_alignment_from_jpeg(jpeg)
         if result is None:
             self._capture_last_error = t("capture.align_analyze_fail")
@@ -1793,6 +1865,7 @@ class AppPresenter:
             self._advance_film_for_realign(step_px=ALIGNMENT_SEARCH_STEP_PX)
             return False
         if result.aligned:
+            self._last_captured_preview_jpeg = jpeg
             self._reset_alignment_attempts()
             self._film35_cycle_pattern_px = self._pattern_pixels_for_active_capture_cycle()
             return self._execute_35mm_first_shot_after_alignment()
@@ -1810,7 +1883,6 @@ class AppPresenter:
         jpeg = self._capture_preview_for_alignment()
         if not jpeg:
             return False
-        self._last_captured_preview_jpeg = jpeg
         result = self._analyze_alignment_from_jpeg(jpeg)
         if result is None:
             if self._increment_alignment_search_or_timeout():
@@ -1884,7 +1956,7 @@ class AppPresenter:
         if ctx is None or self._debug_digitization_gate_pending:
             self._build_and_show_debug_context()
             return False
-        # La decisión se toma sobre el mismo frame mostrado.
+        # La decisión E usa ctx (OpenCV). img1 solo cambia al disparar.
         if ctx.aligned:
             fmt = self.get_format()
             if fmt == "35mm" and self._film35_subphase == Film35Subphase.MID_SEARCH:
@@ -1909,6 +1981,8 @@ class AppPresenter:
             self._log.info("DBG-ALIGN aligned shoot_allowed frame_id=%s", ctx.frame_id)
             if fmt == "35mm" and self._film35_subphase == Film35Subphase.FIRST_SEARCH:
                 self._film35_cycle_pattern_px = self._pattern_pixels_for_active_capture_cycle()
+            # img1: JPEG del frame con el que se dispara, antes de capture() / avance.
+            self._last_captured_preview_jpeg = ctx.jpeg_bytes
             if fmt == "35mm":
                 px = self._film35_cycle_pattern_px or self._pattern_pixels_for_active_capture_cycle()
                 changed = self._shoot_immediate_predicted_and_advance(move_px=px)
@@ -1918,7 +1992,9 @@ class AppPresenter:
             else:
                 changed = self._shoot_immediate_predicted_and_advance(move_px=None)
             if changed:
-                self._build_and_show_debug_context()
+                if not self._build_and_show_debug_context():
+                    self._debug_frame_ctx = None
+                    self._debug_alignment_waiting = True
             return changed
         self._log.info("DBG-ALIGN not_aligned shoot_blocked frame_id=%s", ctx.frame_id)
         if not self._retry_move_film(ALIGNMENT_SEARCH_STEP_PX):
@@ -1941,11 +2017,12 @@ class AppPresenter:
             return True
         if not jpeg:
             return True
-        self._last_captured_preview_jpeg = jpeg
         result = self._analyze_alignment_from_jpeg(jpeg)
         if result is None:
+            self._last_captured_preview_jpeg = jpeg
             return True
         if result.aligned:
+            self._last_captured_preview_jpeg = jpeg
             self._debug_step_requested = False
             return True
         self._capture_last_error = t(
@@ -1969,12 +2046,12 @@ class AppPresenter:
         return False
 
     def _build_and_show_debug_context(self) -> bool:
+        """Recapture para ctx + OpenCV. No escribe img1 (solo el JPEG del disparo)."""
         if self._container is None or self._capture_session is None:
             return False
         jpeg = self._retry_capture_preview()
         if not jpeg:
             return False
-        self._last_captured_preview_jpeg = jpeg
         result = self._analyze_alignment_from_jpeg(jpeg)
         if result is None:
             return False
@@ -2074,6 +2151,7 @@ class AppPresenter:
             ok = self._container.printer_service().move_film(px)
             if ok:
                 self._log.info("DBG-ALIGN step_applied move_px=%s", px)
+                self._sleep_after_film_move()
                 return True
         self._capture_last_error = t("capture.hw_move", max_attempts=max_attempts)
         self._log.error("move_film falló tras %s reintentos", max_attempts)
@@ -2123,6 +2201,7 @@ class AppPresenter:
         if not ok:
             self._capture_last_error = t("capture.realign_move_fail")
             return
+        self._sleep_after_film_move()
         self._log.info("DBG-ALIGN step_applied move_px=%s", px)
         # Ventana USB libre tras move: sondear CR3 pendientes de confirmar.
         self._try_confirm_unconfirmed_shots()
@@ -2133,7 +2212,6 @@ class AppPresenter:
         jpeg = self._retry_capture_preview(max_attempts=1)
         if not jpeg:
             return
-        self._last_captured_preview_jpeg = jpeg
         self._log.info("DBG-ALIGN loop_preview_recaptured")
         self._run_alignment_debug_visualization(jpeg)
 
@@ -2150,7 +2228,8 @@ class AppPresenter:
         now = time.monotonic()
         if now - self._last_alignment_debug_ts < 0.22:
             return
-        jpeg = self._last_captured_preview_jpeg
+        ctx = self._debug_frame_ctx
+        jpeg = ctx.jpeg_bytes if ctx is not None else self._last_captured_preview_jpeg
         if not jpeg:
             try:
                 jpeg = self._capture_one_debug_preview_burst()
@@ -2399,6 +2478,7 @@ class AppPresenter:
             self._capture_last_error = t("capture.move_film_fail")
             self.run_pause_digitization()
             return False
+        self._sleep_after_film_move()
         return True
 
     def _printer_pixels_for_frame(self) -> int:
