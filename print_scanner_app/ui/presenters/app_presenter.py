@@ -1454,8 +1454,18 @@ class AppPresenter:
             return 10
         cfg = self._container.config_repo.load()
         fmt = str(cfg.get("FORMATO_DIGITALIZAR", "16mm")).strip().lower()
-        pattern_key = "PRINTER_PATTERN_35MM" if fmt == "35mm" else "PRINTER_PATTERN_16MM"
-        default_pattern = [22] if fmt == "35mm" else [10]
+        if fmt == "35mm":
+            pattern_key = "PRINTER_PATTERN_35MM"
+            default_pattern = [22]
+        elif fmt == "super8":
+            pattern_key = "PRINTER_PATTERN_SUPER8"
+            default_pattern = [1]
+        elif fmt == "8mm":
+            pattern_key = "PRINTER_PATTERN_8MM"
+            default_pattern = [1]
+        else:
+            pattern_key = "PRINTER_PATTERN_16MM"
+            default_pattern = [10]
         pattern = cfg.get(pattern_key, default_pattern)
         if not isinstance(pattern, list) or not pattern:
             pattern = default_pattern
@@ -2486,8 +2496,18 @@ class AppPresenter:
             return 10
         cfg = self._container.config_repo.load()
         fmt = str(cfg.get("FORMATO_DIGITALIZAR", "16mm")).strip().lower()
-        pattern_key = "PRINTER_PATTERN_35MM" if fmt == "35mm" else "PRINTER_PATTERN_16MM"
-        default_pattern = [22] if fmt == "35mm" else [10]
+        if fmt == "35mm":
+            pattern_key = "PRINTER_PATTERN_35MM"
+            default_pattern = [22]
+        elif fmt == "super8":
+            pattern_key = "PRINTER_PATTERN_SUPER8"
+            default_pattern = [1]
+        elif fmt == "8mm":
+            pattern_key = "PRINTER_PATTERN_8MM"
+            default_pattern = [1]
+        else:
+            pattern_key = "PRINTER_PATTERN_16MM"
+            default_pattern = [10]
         pattern = cfg.get(pattern_key, default_pattern)
         if not isinstance(pattern, list) or not pattern:
             pattern = default_pattern

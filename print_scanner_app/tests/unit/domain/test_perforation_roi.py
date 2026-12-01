@@ -30,8 +30,9 @@ def test_overlay_16mm_shifted_up_with_roi():
     assert (rx1, ry1, rx2, ry2) == (200.0, 295.0, 310.0, 200.0)
 
 
-def test_roi_8mm_uses_16mm_preset():
-    assert roi_for_format("8mm") == roi_for_format("16mm")
+def test_roi_8mm_uses_own_preset_like_super8():
+    assert roi_for_format("8mm") == roi_for_format("super8")
+    assert roi_for_format("8mm") != roi_for_format("16mm")
 
 
 def test_roi_from_config_override_partial():

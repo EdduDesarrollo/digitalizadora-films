@@ -40,6 +40,8 @@ class RoiSpec:
 # 16mm: banda histórica 160–240 desplazada 5 px hacia arriba (155–235).
 _ROI_16MM = RoiSpec(xi=200, yi=155, xf=290, yf=235)
 _ROI_35MM = RoiSpec(xi=175, yi=70, xf=250, yf=155)
+_ROI_SUPER8 = RoiSpec(xi=200, yi=250, xf=290, yf=350)  # mismo valor que 16mm por ahora
+_ROI_8MM = RoiSpec(xi=200, yi=250, xf=290, yf=350)  # mismo valor que Super 8 por ahora
 
 UMBRAL_GREY_DEFAULT = 252
 
@@ -47,6 +49,8 @@ UMBRAL_GREY_DEFAULT = 252
 # 16mm: mismo desplazamiento +5 en ry_top (mayor ry = más arriba en pantalla).
 _OVERLAY_RECT_16MM = (200.0, 295.0, 310.0, 200.0)  # rx1, ry1_top, rx2, ry2_top
 _OVERLAY_RECT_35MM = (180.0, 560.0, 240.0, 490.0)
+_OVERLAY_RECT_SUPER8 = (200.0, 395, 310.0, 295.0)  # mismo valor que 16mm por ahora
+_OVERLAY_RECT_8MM = (200.0, 395, 310.0, 295.0)  # mismo valor que Super 8 por ahora
 OVERLAY_BASE_W = 1024.0
 OVERLAY_BASE_H = 768.0
 
@@ -60,6 +64,11 @@ def _normalize_format(fmt: str) -> str:
 
 def roi_for_format(format_str: str) -> RoiSpec:
     """ROI por defecto según formato (Y fija; xi/xf históricos como referencia)."""
+    raw = (format_str or "16mm").strip().lower()
+    if raw in ("super8", "super 8"):
+        return _ROI_SUPER8
+    if raw == "8mm":
+        return _ROI_8MM
     f = _normalize_format(format_str)
     if f == "35mm":
         return _ROI_35MM
@@ -86,7 +95,13 @@ def roi_from_config(config: Mapping[str, Any] | None, format_str: str) -> RoiSpe
     raw = config.get("PERFORATION_ROI")
     if not isinstance(raw, dict):
         return base
-    key = _normalize_format(format_str)
+    raw_fmt = (format_str or "16mm").strip().lower()
+    if raw_fmt in ("super8", "super 8"):
+        key = "super8"
+    elif raw_fmt == "8mm":
+        key = "8mm"
+    else:
+        key = _normalize_format(format_str)
     entry = raw.get(key)
     if not isinstance(entry, dict):
         default_e = raw.get("default")
@@ -231,8 +246,14 @@ def overlay_rect_for_format(format_str: str, side: PerforationSide = "left") -> 
     Rectángulo de cuadrícula Kivy (rx1, ry1_top, rx2, ry2_top) en espacio base 1024×768.
     Con ``side=right`` espeja solo X: ``x' = base_w - x``.
     """
-    f = _normalize_format(format_str)
-    rx1, ry1, rx2, ry2 = _OVERLAY_RECT_35MM if f == "35mm" else _OVERLAY_RECT_16MM
+    raw = (format_str or "16mm").strip().lower()
+    if raw in ("super8", "super 8"):
+        rx1, ry1, rx2, ry2 = _OVERLAY_RECT_SUPER8
+    elif raw == "8mm":
+        rx1, ry1, rx2, ry2 = _OVERLAY_RECT_8MM
+    else:
+        f = _normalize_format(format_str)
+        rx1, ry1, rx2, ry2 = _OVERLAY_RECT_35MM if f == "35mm" else _OVERLAY_RECT_16MM
     if side == "right":
         rx1, rx2 = mirror_x_pair(rx1, rx2, OVERLAY_BASE_W)
     return rx1, ry1, rx2, ry2
