@@ -42,7 +42,7 @@ PauseUiCb = Callable[[], None]
 # Ráfaga de previews de debug: for _ in range(5): capture_preview; sleep(0.01).
 # Override opcional en config.json: DEBUG_PREVIEW_BURST, DEBUG_PREVIEW_BURST_SLEEP.
 PREVIEW_BURST_DEFAULT = 5
-PREVIEW_BURST_SLEEP_DEFAULT = 0.02
+PREVIEW_BURST_SLEEP_DEFAULT = 0.01
 
 # Pausa + popup de mantenimiento impresora (`docs/PAUSAR_500_FRAMES.md`).
 PRINTER_CLEAN_FRAME_INTERVAL = 500
@@ -62,7 +62,7 @@ RAW_DOWNLOAD_CAPTURE_IDLE_TIMEOUT_S = 5.0
 # Sigue activa la pausa por desync (CR3 en cámara más nuevo que el esperado).
 IMMEDIATE_TO_MOVE_DELAY_S = 0
 # Default / tope de POST_MOVE_SETTLE_S en config.json (tras move_film OK, no antes).
-POST_MOVE_SETTLE_S = 0.250
+POST_MOVE_SETTLE_S = 0.01
 POST_MOVE_SETTLE_MAX_S = 2.0
 # Tras cerrar sesiones gphoto al salir: deja asentar el USB/PTP (sin power-cycle).
 # En el path de exit de UI se omite (settle=False): el sleep en el hilo principal
@@ -1454,8 +1454,18 @@ class AppPresenter:
             return 10
         cfg = self._container.config_repo.load()
         fmt = str(cfg.get("FORMATO_DIGITALIZAR", "16mm")).strip().lower()
-        pattern_key = "PRINTER_PATTERN_35MM" if fmt == "35mm" else "PRINTER_PATTERN_16MM"
-        default_pattern = [22] if fmt == "35mm" else [10]
+        if fmt == "35mm":
+            pattern_key = "PRINTER_PATTERN_35MM"
+            default_pattern = [22]
+        elif fmt == "super8":
+            pattern_key = "PRINTER_PATTERN_SUPER8"
+            default_pattern = [1]
+        elif fmt == "8mm":
+            pattern_key = "PRINTER_PATTERN_8MM"
+            default_pattern = [1]
+        else:
+            pattern_key = "PRINTER_PATTERN_16MM"
+            default_pattern = [10]
         pattern = cfg.get(pattern_key, default_pattern)
         if not isinstance(pattern, list) or not pattern:
             pattern = default_pattern
@@ -1473,6 +1483,25 @@ class AppPresenter:
 
     def _reset_alignment_attempts(self) -> None:
         self._alignment_search_attempts = 0
+
+    def _log_alignment_analysis(self, result) -> None:
+        """Log de cada análisis de perforación (acierto y fallo): px blancos + ROI."""
+        roi = result.roi_effective
+        self._log.info(
+            "ALIGN px_blancos=%s umbral=%s aligned=%s roi=%s,%s,%s,%s side=%s "
+            "rail_floor=%s attempt=%s fmt=%s",
+            int(result.white_pixel_count),
+            self.get_threshold(),
+            bool(result.aligned),
+            int(roi.xi),
+            int(roi.yi),
+            int(roi.xf),
+            int(roi.yf),
+            result.side,
+            bool(result.rail_floor),
+            int(self._alignment_search_attempts) + 1,
+            self.get_format(),
+        )
 
     def _increment_alignment_search_or_timeout(self) -> bool:
         """True si se disparó timeout (digitación pausada)."""
@@ -1820,6 +1849,7 @@ class AppPresenter:
                 return False
             self._advance_film_for_realign(step_px=ALIGNMENT_SEARCH_STEP_PX)
             return False
+        self._log_alignment_analysis(result)
         if result.aligned:
             self._last_captured_preview_jpeg = jpeg
             self._reset_alignment_attempts()
@@ -1864,6 +1894,7 @@ class AppPresenter:
                 return False
             self._advance_film_for_realign(step_px=ALIGNMENT_SEARCH_STEP_PX)
             return False
+        self._log_alignment_analysis(result)
         if result.aligned:
             self._last_captured_preview_jpeg = jpeg
             self._reset_alignment_attempts()
@@ -1889,6 +1920,7 @@ class AppPresenter:
                 return False
             self._advance_film_for_realign(step_px=ALIGNMENT_SEARCH_STEP_PX)
             return False
+        self._log_alignment_analysis(result)
         if result.aligned:
             self._reset_alignment_attempts()
             px = self._film35_cycle_pattern_px
@@ -2486,8 +2518,18 @@ class AppPresenter:
             return 10
         cfg = self._container.config_repo.load()
         fmt = str(cfg.get("FORMATO_DIGITALIZAR", "16mm")).strip().lower()
-        pattern_key = "PRINTER_PATTERN_35MM" if fmt == "35mm" else "PRINTER_PATTERN_16MM"
-        default_pattern = [22] if fmt == "35mm" else [10]
+        if fmt == "35mm":
+            pattern_key = "PRINTER_PATTERN_35MM"
+            default_pattern = [22]
+        elif fmt == "super8":
+            pattern_key = "PRINTER_PATTERN_SUPER8"
+            default_pattern = [1]
+        elif fmt == "8mm":
+            pattern_key = "PRINTER_PATTERN_8MM"
+            default_pattern = [1]
+        else:
+            pattern_key = "PRINTER_PATTERN_16MM"
+            default_pattern = [10]
         pattern = cfg.get(pattern_key, default_pattern)
         if not isinstance(pattern, list) or not pattern:
             pattern = default_pattern

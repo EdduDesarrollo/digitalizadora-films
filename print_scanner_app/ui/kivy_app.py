@@ -701,15 +701,18 @@ def run_modular_app(
             def do_set_format_popup(_inst=None):
                 box = BoxLayout(orientation="vertical", spacing=6, padding=[10, 16, 10, 8])
                 formats = ["8mm", "super8", "16mm", "35mm"]
-                disabled_formats = {"8mm", "super8"}
                 row = BoxLayout(orientation="horizontal", spacing=8, size_hint_y=None, height=56)
                 for fmt in formats:
-                    label = "35mm\n(beta)" if fmt == "35mm" else fmt
-                    b = MenuButton(text=label, size_hint_x=1, height=56)
-                    if fmt in disabled_formats:
-                        b.disabled = True
+                    if fmt == "8mm":
+                        label = "8mm\n(beta)"
+                    elif fmt == "super8":
+                        label = "Super 8\n(beta)"
+                    elif fmt == "35mm":
+                        label = "35mm\n(beta)"
                     else:
-                        b.bind(on_release=lambda _x, f=fmt: (set_fmt(f), pop.dismiss()))
+                        label = fmt
+                    b = MenuButton(text=label, size_hint_x=1, height=56)
+                    b.bind(on_release=lambda _x, f=fmt: (set_fmt(f), pop.dismiss()))
                     row.add_widget(b)
                 box.add_widget(Label(text=t("format.select_label"), size_hint_y=None, height=28))
                 box.add_widget(row)
